@@ -3465,12 +3465,24 @@ function makeEngine(SRD) {
     const rest = rows.slice(6);
     return {total, kinds: rows.length, rows: [...rows.slice(0, 6), {label: 'Everything else', v: rest.reduce((t, r) => t + r.v, 0), count: rest.length}]};
   }
-  /* The rules' creature a note is named for, to look up: the name, or the name of one of them ("Wolves") */
+  /* The rules' creature a note is named for, to look up: the name, or the name of one of them ("Wolves"), or
+     a rules creature named inside a longer name ("The miller's mastiffs"), as whole words; where several
+     fit, the longest ("Giant Rats" are giant rats, not rats). Worked out once a name. */
+  const CR_NAMED = new Map();
+  const crPlurals = w => [w, w + 's', w + 'es', w.replace(/f$/, 'ves'), w.replace(/fe$/, 'ves'), w.replace(/y$/, 'ies')];
+  const reEsc = t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   function creatureInRules(name) {
-    const nm = String(name || '').trim().toLowerCase();
+    const nm = String(name || '').trim().toLowerCase().replace(/[’]/g, "'");
     if (!nm) return null;
-    const all = Object.values(SRD.creatures || {}), by = w => all.find(b => b && String(b.name || '').toLowerCase() === w) || null;
-    return by(nm) || (/ves$/.test(nm) && by(nm.replace(/ves$/, 'f'))) || (/es$/.test(nm) && by(nm.slice(0, -2))) || (/s$/.test(nm) && by(nm.slice(0, -1))) || null;
+    if (CR_NAMED.has(nm)) return CR_NAMED.get(nm);
+    const all = Object.values(SRD.creatures || {}).filter(b => b && b.name && !b.shadow);
+    // every rules creature named in it as whole words, singular or plural (the name itself among them); the longest
+    const fits = all.filter(b => { const w = String(b.name).toLowerCase();
+      return new RegExp(`(^|[^a-z0-9])(${[...new Set(crPlurals(w))].map(reEsc).join('|')})(?![a-z0-9])`).test(nm); });
+    const hit = fits.sort((a, b) => b.name.length - a.name.length || a.name.localeCompare(b.name))[0] || null;
+    if (CR_NAMED.size > 500) CR_NAMED.clear();
+    CR_NAMED.set(nm, hit);
+    return hit;
   }
   /* A rank written into the name, "The Restless Spirit - Silver", offered to be moved where it belongs:
      a few words after a dash, on a quest or curse that has no rank yet. */
@@ -10198,12 +10210,64 @@ const recoveryText = rec => {
 const FOCUSABLE = 'button, input, select, textarea, summary, a[href], [tabindex]:not([tabindex="-1"])';
 const focusKey = el => el.tagName + '|' + JSON.stringify(Object.assign({}, el.dataset));
 const canFocus = el => !!(el && el.isConnected && el.getClientRects().length && !el.disabled && !el.closest('details:not([open]) > :not(summary)'));
+/* ---------- The box being typed in stays in the page
+   A search box draws its results again at every letter, and a number box often its row. Drawn the plain way,
+   the box itself was replaced by a new copy each time. On an iPad or iPhone taking the box out of the page
+   closes the keyboard, and giving the focus to the new copy can't open it again: only a tap opens it. So,
+   while a box has the focus, a redraw keeps that very box where it stands and replaces everything around
+   it: at each level from the outside in, the box's ancestors stay and their other children are swapped for
+   the new ones, and each kept element takes the new attributes (the box keeps what has been typed). If the
+   new drawing has no such box in the same place, it is drawn the plain way. */
+const TYPED_IN = 'input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=button]):not([type=submit]):not([type=reset]):not([type=file]):not([type=color]):not([type=image]), textarea';
+function typingIn(el) {
+  const ae = document.activeElement;
+  return ae && ae !== el && ae.id && el.contains(ae) && ae.matches(TYPED_IN) ? ae : null;
+}
+function takeAttrs(keep, put, box) {
+  [...keep.attributes].forEach(a => { if (!put.hasAttribute(a.name) && !(box && a.name === 'value')) keep.removeAttribute(a.name); });
+  [...put.attributes].forEach(a => { if (box && a.name === 'value') return; if (keep.getAttribute(a.name) !== a.value) keep.setAttribute(a.name, a.value); });
+  // what was typed has just been settled (Enter): the box says it back the ledger's way, "2:30" as "2 h 30 min"
+  if (box && committing && keep.value !== put.value) keep.value = put.value;
+}
+let committing = false;   // set while a box's change is being kept (see onChange)
+/* el's contents become html (or the children of a node given instead), keeping the box being typed in */
+function swapIn(el, html) {
+  const ae = typingIn(el);
+  const plain = () => { if (typeof html === 'string') el.innerHTML = html; else el.replaceChildren(...html.childNodes); };
+  if (!ae) { plain(); return; }
+  let root = html;
+  if (typeof html === 'string') { const tpl = document.createElement('template'); tpl.innerHTML = html; root = tpl.content; }
+  const nu = [...root.querySelectorAll('[id]')].find(x => x.id === ae.id);
+  const oldPath = [], newPath = [];
+  for (let n = ae; n && n !== el; n = n.parentNode) oldPath.unshift(n);
+  for (let n = nu; n && n !== root; n = n.parentNode) newPath.unshift(n);
+  if (!nu || nu.tagName !== ae.tagName || (nu.getAttribute('type') || '') !== (ae.getAttribute('type') || '') || oldPath.length !== newPath.length || oldPath.some((n, i) => n.tagName !== newPath[i].tagName)) {
+    if (typeof html === 'string') el.innerHTML = html; else el.replaceChildren(...root.childNodes);
+    return;
+  }
+  let oldParent = el, newParent = root;
+  oldPath.forEach((keep, i) => {
+    const put = newPath[i], before = [], after = [];
+    let past = false;
+    [...newParent.childNodes].forEach(n => { if (n === put) past = true; else (past ? after : before).push(n); });
+    [...oldParent.childNodes].forEach(n => { if (n !== keep) n.remove(); });
+    keep.before(...before); keep.after(...after);
+    takeAttrs(keep, put, i === oldPath.length - 1);
+    oldParent = keep; newParent = put;
+  });
+}
+/* One element for another, keeping the box being typed in, if it is inside */
+function swapNode(old, fresh) {
+  if (!typingIn(old)) { old.replaceWith(fresh); return old.isConnected ? old : fresh; }
+  takeAttrs(old, fresh, false); swapIn(old, fresh); return old;
+}
 function withFocus(fn) {
-  const ae = document.activeElement, mine = !!(ae && ae !== document.body && ae.closest && ae.closest('#app')), id = mine ? ae.id : '';
+  // the focus is kept in the sheet, or in a window open over it, whichever it is in
+  const ae = document.activeElement, scope = ae && ae !== document.body && ae.closest ? ae.closest('#app, dialog') : null, mine = !!scope, id = mine ? ae.id : '';
   let s = null, e = null, key = '', nth = 0, after = [], before = [];
   if (id) { try { s = ae.selectionStart; e = ae.selectionEnd; } catch (_) {} }
   if (mine) {
-    const all = [...document.querySelectorAll('#app :is(' + FOCUSABLE + ')')], at = all.indexOf(ae);
+    const all = [...scope.querySelectorAll(':is(' + FOCUSABLE + ')')], at = all.indexOf(ae);
     if (!id && Object.keys(ae.dataset).length) { key = focusKey(ae); nth = all.filter(x => x.tagName === ae.tagName && focusKey(x) === key).indexOf(ae); }
     if (at >= 0) { after = all.slice(at + 1, at + 40).filter(x => x.id && !ae.contains(x)).map(x => x.id); before = all.slice(Math.max(0, at - 20), at).filter(x => x.id && !x.contains(ae)).map(x => x.id).reverse(); }
   }
@@ -10212,12 +10276,14 @@ function withFocus(fn) {
   const now = document.activeElement;
   if (!mine || (now && now !== document.body && now.isConnected)) return;
   let to = null;
-  if (key) { const same = [...document.querySelectorAll('#app ' + ae.tagName.toLowerCase())].filter(x => focusKey(x) === key && canFocus(x)); to = same[nth] || same[same.length - 1] || null; }
+  if (key) { const same = [...scope.querySelectorAll(ae.tagName.toLowerCase())].filter(x => focusKey(x) === key && canFocus(x)); to = same[nth] || same[same.length - 1] || null; }
   if (!to) to = after.concat(before).map(x => document.getElementById(x)).find(canFocus) || null;
   if (to) to.focus({preventScroll: true});
 }
 let rendering = false, renderFail = '';
+let holdDraw = false, drawHeld = false;   // a draw held back until the focus has moved (see onChange)
 function render() {
+  if (holdDraw) { drawHeld = true; return; }
   if (rendering) return; rendering = true;
   applyTheme();
   try {
@@ -10241,7 +10307,7 @@ function render() {
         body = failHTML();
       }
       // the app's bar is the page's one banner; everything under it is the page's main part, for a screen reader to jump to
-      app.innerHTML = appbarHTML() + `<main id="main">${stuckHTML()}${body}</main>`;
+      swapIn(app, appbarHTML() + `<main id="main">${stuckHTML()}${body}</main>`);
       if (readOnly) lockDown(app);
       else if (playLocked()) lockPlay(app);
       /* The open tab is centred in the frame before the next paint, not here: reading the row's width
@@ -10260,6 +10326,7 @@ function render() {
    written in full, so the row is exactly what a whole redraw would give; anything out of the ordinary
    (a draw already under way, a tab that failed, a row that is not there) falls back to a whole redraw. */
 function renderPart(id) {
+  if (holdDraw) { drawHeld = true; return; }
   const old = document.getElementById(id);
   if (rendering || !ready || ui.view !== 'sheet' || !CH[ui.cur] || renderFail || !old) { render(); return; }
   let fresh = null;
@@ -10272,7 +10339,7 @@ function renderPart(id) {
   rendering = true;
   try {
     applyTheme();
-    withFocus(() => { old.replaceWith(fresh); if (readOnly) lockDown(fresh); else if (playLocked()) lockPlay(fresh); });
+    withFocus(() => { const now = swapNode(old, fresh); if (readOnly) lockDown(now); else if (playLocked()) lockPlay(now); });
     paintStatus();
   } finally { rendering = false; }
 }
@@ -12799,12 +12866,12 @@ function creatureHTML(n) {
         return `<button class="chip cr-c ${on ? 'on' : ''}" id="crc-${id}-${x.id}" data-act="cr-cond" data-id="${id}" data-c="${x.id}" aria-pressed="${on}">${x.name}</button>`; }).join('')}</div></div>`;
   return `<div class="cr-box" id="cr-${id}">
     <p class="cr-line" id="crl-${id}">${line ? esc(line) : '<span class="tiny-note">Nothing learned yet of what hurts it.</span>'}</p>
+    ${ruled ? `<p class="tiny-note cr-rules">In the rules: <span class="ref" data-ref="creature:${esc(ruled.id)}">${esc(ruled.name)}</span></p>` : ''}
     <div class="cr-row"><span class="cr-slain">Slain <b id="crs-${id}">${slain}</b></span>${readOnly ? '' : `<span class="cr-steps">
       <button class="btn sm" id="crs-dn-${id}" data-act="cr-slain" data-id="${id}" data-d="-1" aria-label="One fewer slain" ${slain ? '' : 'disabled'}>−</button>
       <button class="btn sm" id="crs-up-${id}" data-act="cr-slain" data-id="${id}" data-d="1" aria-label="One more slain">+</button></span>
       <button class="link" id="crf-${id}" data-act="cr-fold" data-id="${id}" aria-expanded="${open}">${open ? 'Done' : 'What hurts it'}</button>`}</div>
-    ${chips}
-    ${ruled ? `<p class="tiny-note cr-rules">In the rules: <span class="ref" data-ref="creature:${esc(ruled.id)}">${esc(ruled.name)}</span></p>` : ''}</div>`;
+    ${chips}</div>`;
 }
 function notesHTML(ses) {
   const all = noteEntries(ui.cur), kind = E.NOTE_TYPES.some(t => t[0] === ui.nk) ? ui.nk : 'all', q = String(ui.nq || '').trim().toLowerCase();
@@ -13163,7 +13230,7 @@ function showDlg(el) {
 function startsHalf(el) { return el.id === 'refdlg' || (el.id === 'tbldlg' && !!(ui.tbl && ui.tbl.id)); }
 function sheetFull(d) { if (d && d.classList.contains('half')) d.classList.remove('half'); }
 function closeDlg(el) { try { el.close(); } catch (_) { el.removeAttribute('open'); } }
-function renderInto(el, html) { withFocus(() => { el.innerHTML = html; }); }
+function renderInto(el, html) { withFocus(() => { swapIn(el, html); }); }
 
 /* ---------- Level up (multiclassing included) */
 /* planning: the same dialog, kept as a plan for the next level instead of taken now. A plan already made
@@ -14095,8 +14162,8 @@ function renderTables() {
 
 /* ---------- One search over everything the ledger knows: the free rules and your books together */
 let FINDEX = null;
-const FIND_KINDS = [['all', 'All'], ['spell', 'Spells'], ['item', 'Items'], ['feature', 'Features'], ['rule', 'Rules'], ['table', 'Tables'], ['facility', 'Bastion'], ['class', 'Classes']];
-const FIND_LABEL = {spell: 'Spells', item: 'Items', feature: 'Features and feats', rule: 'Rules', table: 'Tables', facility: 'Bastion facilities', class: 'Classes, species and backgrounds'};
+const FIND_KINDS = [['all', 'All'], ['spell', 'Spells'], ['item', 'Items'], ['feature', 'Features'], ['creature', 'Creatures'], ['rule', 'Rules'], ['table', 'Tables'], ['facility', 'Bastion'], ['class', 'Classes']];
+const FIND_LABEL = {spell: 'Spells', item: 'Items', feature: 'Features and feats', creature: 'Creatures', rule: 'Rules', table: 'Tables', facility: 'Bastion facilities', class: 'Classes, species and backgrounds'};
 function findIndex() {
   if (FINDEX) return FINDEX;
   const out = [];
@@ -14106,6 +14173,10 @@ function findIndex() {
   const money = p => `${String(p.v).replace(/\B(?=(\d{3})+(?!\d))/g, ',')} ${String(p.d).toUpperCase()}`;
   Object.values(SRD.items || {}).forEach(i => add('item', i.id, i.shadow || i.npc ? '' : i.name, [rare(i.rarity), i.attune === 'required' ? 'Attunement' : '', i.price ? money(i.price) : ''].filter(Boolean).join(' · '), i.text));
   Object.values(SRD.features || {}).forEach(f => add('feature', f.id, f.name, f.req || {feat: 'Feat', class: 'Class feature', species: 'Species trait'}[f.kind] || '', f.text));
+  // creatures: the beasts a Druid becomes and a spell calls up, and any your books bring
+  const said = x => (Array.isArray(x) ? x : []).map(t => `${t.name || ''} ${t.text || ''}`).join(' ');
+  Object.values(SRD.creatures || {}).forEach(b => add('creature', b.id, b.shadow ? '' : b.name, [b.type && b.type !== 'custom' ? cap(b.type) : '', b.crText != null && b.crText !== '' ? `CR ${b.crText}` : '', b.size].filter(Boolean).join(' · '),
+    [said(b.traits), said(b.actions), said(b.bonus), said(b.reactions)].join(' ')));
   Object.values(SRD.facilities || {}).forEach(f => add('facility', f.id, f.name, `Level ${f.level} · ${E.FAC_SIZES[f.size] ? E.FAC_SIZES[f.size].label : f.size}`, f.text));
   Object.values(SRD.tables || {}).forEach(t => add('table', t.id, t.name, `${t.formula || 'table'} · ${t.rows.length} row${t.rows.length === 1 ? '' : 's'}`, t.rows.map(r => r.text).join(' ')));
   Object.entries(SRD.rules || {}).forEach(([id, r]) => add('rule', id, r.name, r.chapter ? `${r.chapter}${r.book ? ' · your books' : ''}` : 'Rules glossary', r.text));
@@ -14221,7 +14292,7 @@ function renderFind() {
   const r = findHits(q, kind);
   const n = findIndex().length;
   const body = String(q).trim().length < 2
-    ? `<p class="muted">Type two letters or more: spells, magic items, gear, class features, feats, roll tables, Bastion facilities, classes, species and backgrounds. Or read a chapter below.</p>${browseHTML()}`
+    ? `<p class="muted">Type two letters or more: spells, magic items, gear, class features, feats, creatures, roll tables, Bastion facilities, classes, species and backgrounds. Or read a chapter below.</p>${browseHTML()}`
     : r.total ? `${findListHTML(r.names, kind === 'all' ? 8 : 0)}
         ${r.deep.length ? `<h3 class="lvl-h">Mentioned in the text <span class="later-note">${r.deep.length}</span></h3>
           <ul class="cat-list">${r.deep.slice(0, 12).map(x => `<li><div><span class="ref" data-ref="${esc(x.ref)}">${esc(x.name)}</span><span class="sub"> · ${esc(FIND_LABEL[findKind(x.kind)] || x.kind)}${x.sub ? ' · ' + esc(x.sub) : ''}</span></div>
@@ -17445,7 +17516,8 @@ function onInput(e) {
     if (v === null) return; if (v) entry.played = v; else delete entry.played; saveEntry(el.dataset.played); return; }
   if (el.dataset.ent) { const [id, f] = el.dataset.ent.split('.'); const entry = EN[id];
     if (entry) { asNote(entry, f); entry[f] = el.value; saveEntry(id); } return; }
-  if (el.dataset.nq) { ui.nq = el.value; const list = document.getElementById('notes-panel'); if (list) { const at = el.selectionStart; list.outerHTML = notesHTML(sessionsNewestFirst(ui.cur)); const f = document.getElementById('nq'); if (f) { f.focus(); try { f.setSelectionRange(at, at); } catch (_) {} } } return; }
+  if (el.dataset.nq) { ui.nq = el.value; const list = document.getElementById('notes-panel'); if (list) { const tpl = document.createElement('template'); tpl.innerHTML = notesHTML(sessionsNewestFirst(ui.cur));
+    const fresh = tpl.content.firstElementChild; if (fresh) withFocus(() => swapNode(list, fresh)); } return; }
   // the weight of one, typed in the unit beside it and kept in pounds
   // a debt being written: kept as it is typed, drawn again only when it is added
   if (el.dataset.debtf && ui.debtAdd && el.dataset.debtf !== 'who') { ui.debtAdd[el.dataset.debtf] = el.value; return; }
@@ -17476,7 +17548,19 @@ function held(el, v) {
 
 /* Naming the old Notes box, or giving it a type, makes it a note like any other: same words, same id. */
 function asNote(e, f) { if (e.kind === 'notes' && (f === 'name' || f === 'type')) { e.kind = 'note'; if (!e.type) e.type = 'general'; if (e.name === undefined) e.name = 'Notes'; if (!e.n) e.n = Date.now(); } }
+/* A box changes when it is left. Left by Enter, the focus stays in it. Left by a tap on another box or
+   button (or by Tab), the browser fires the change before the focus reaches what comes next; drawn then,
+   the page would replace the very thing tapped (so the tap came to nothing) or hand the focus back to the
+   box just left. So a box the browser says was left has its change kept at once and the page drawn a
+   moment later, once the focus is where the person put it; and the focus is not sent back. */
 function onChange(e) {
+  const el = e.target, left = e.isTrusted && el && el.id && el.matches && el.matches(TYPED_IN) && document.activeElement !== el ? el.id : '';
+  if (!left) { committing = true; try { changeOf(e); } finally { committing = false; } return; }
+  holdDraw = true; drawHeld = false;
+  try { changeOf(e); } finally { holdDraw = false; }
+  if (drawHeld) setTimeout(() => { if (ui.focus === left) ui.focus = null; render(); }, 0);
+}
+function changeOf(e) {
   if (playLocked() && e.target && e.target.classList && e.target.classList.contains('locked')) return;   // locked for play
   if (e.target && e.target.dataset && e.target.dataset.played && !readOnly) { const el = e.target, entry = EN[el.dataset.played]; if (!entry || num(entry.playStart) > 0) return;
     const v = E.parsePlayed(el.value);
