@@ -761,6 +761,9 @@ textarea.code{font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-s
 /* What a fresh reading of the books changed, said once, after it is stored */
 .bk-diff{border:1px solid var(--line);border-left:3px solid var(--silver);border-radius:var(--r-md);padding:8px 12px;margin:8px 0;display:grid;gap:4px;background:var(--sunk)}
 .bk-diff p{margin:0}
+.bk-sheets{border:1px solid var(--line);border-left:3px solid var(--silver);border-radius:var(--r-md);padding:8px 12px;margin:8px 0;display:grid;gap:4px;background:var(--sunk)}
+.bk-sheets p,.bk-sheets ul{margin:0}
+.bk-unread{margin:6px 0}.bk-unread summary{cursor:pointer;padding-block:6px}.bk-unread ul{margin:4px 0;padding-left:18px;display:grid;gap:2px}.bk-unread p{margin:4px 0 0}.bk-sheets ul{padding-left:18px;display:grid;gap:2px}
 .bk-status.good{color:var(--good)}
 .bk-status.bad{color:var(--bad)}
 .bk-loaded{display:grid;gap:6px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--sunk)}
@@ -3474,7 +3477,8 @@ function makeEngine(SRD) {
   function noteRings(notes, at, hideFinished) {
     const g = noteGraph(notes), by = new Map((notes || []).filter(x => x && x.id).map(x => [x.id, x]));
     if (!g.has(at)) return null;
-    const ok = id => by.has(id) && (!hideFinished || id === at || !noteFinished(by.get(id)));
+    // the one in the middle is never among its own rings, so it is never left out whatever it is
+    const ok = id => by.has(id) && (!hideFinished || !noteFinished(by.get(id)));
     const kindAt = id => NOTE_TYPES.findIndex(t => t[0] === noteType(by.get(id)));
     const first = [...g.get(at)].filter(ok).sort((a, b) => kindAt(a) - kindAt(b) || noteName(by.get(a)).localeCompare(noteName(by.get(b))));
     const inner = new Set(first), hang = new Map();
@@ -7206,6 +7210,46 @@ function makeEngine(SRD) {
      tab: the players' own troops, so a player can read what a defender of each kind does. */
   const bastionDefenders = () => Object.values(CREATURES()).filter(b => b && !b.shadow && /^bastion defender\b/i.test(String(b.name || '')))
     .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  /* A sheet's figures, the ones a player reads at the table: for telling whether new or changed books moved
+     anything. Worked out on a copy, so the character is left as it was. A sheet that can't be worked out says
+     so rather than throwing: the question is then answered for everyone else. */
+  function sheetFigures(c0) {
+    let d;
+    try { d = derive(migrate(clone(c0))); } catch (e) { return {error: String((e && e.message) || e)}; }
+    const nameOf = (coll, id) => ((SRD[coll] || {})[id] || {}).name || id;
+    const uniq = list => [...new Set(list.filter(Boolean))].sort((x, y) => String(x).localeCompare(String(y)));
+    return {
+      level: d.level, classes: d.classes.map(x => `${x.name} ${x.level}${x.subName ? ` (${x.subName})` : ''}`).join(' / '),
+      ac: d.ac, hp: d.hpMax, init: d.init, speed: (d.speed || {}).walk, passive: (d.passive || {}).prc,
+      saves: Object.fromEntries(ABIL.map(k => [k, ((d.saves || {})[k] || {}).bonus])),
+      skills: Object.fromEntries(Object.entries(d.skills || {}).map(([k, v]) => [k, v.bonus != null ? v.bonus : v.total])),
+      attacks: (d.attacks || []).map(a => `${a.name}: ${a.hit >= 0 ? '+' : ''}${a.hit}, ${a.dmg}`).sort(),
+      casting: (d.casting || []).map(x => `${x.cls || x.name || ''} DC ${x.dc}, attack ${x.attack}`).sort(),
+      features: uniq((d.features || []).map(x => (x.f && x.f.name) || nameOf('features', x.id))),
+      spells: uniq((d.spells || []).map(x => nameOf('spells', x.id))),
+      missing: (d.missing || []).length, open: (d.pending || []).length,
+    };
+  }
+  const FIG_WORDS = {level: 'Level', classes: 'Classes', ac: 'Armor Class', hp: 'Hit points', init: 'Initiative', speed: 'Speed', passive: 'Passive Perception',
+    attacks: 'Attacks', casting: 'Spellcasting', features: 'Features', spells: 'Spells', missing: 'Missing from the rules', open: 'Choices to make', error: 'Could not be worked out'};
+  /* What moved between two sets of a sheet's figures, in words: a figure as was and now, a list as what it lost and gained */
+  function figuresMoved(a, b) {
+    const A = a || {}, B = b || {}, out = [];
+    const ab = k => `${(ANAME[k] || k)} save`, sk = k => (SKILLS[k] || [k])[0];
+    Object.keys(FIG_WORDS).forEach(k => {
+      const x = A[k], y = B[k];
+      if (Array.isArray(x) || Array.isArray(y)) {
+        const xs = new Set(x || []), ys = new Set(y || []);
+        const lost = [...xs].filter(v => !ys.has(v)), gained = [...ys].filter(v => !xs.has(v));
+        if (lost.length || gained.length) out.push({what: FIG_WORDS[k], lost, gained});
+      } else if (JSON.stringify(x) !== JSON.stringify(y)) out.push({what: FIG_WORDS[k], was: x, now: y});
+    });
+    [['saves', ab], ['skills', sk]].forEach(([k, word]) => {
+      const x = A[k] || {}, y = B[k] || {};
+      [...new Set([...Object.keys(x), ...Object.keys(y)])].forEach(key => { if (x[key] !== y[key]) out.push({what: word(key), was: x[key], now: y[key]}); });
+    });
+    return out;
+  }
   function wildShapeInfo(c, D) {
     const idents = new Set((D.features || []).map(x => x.f && x.f.ident).filter(Boolean));
     const has = idents.has('wild-shape');
@@ -7618,7 +7662,7 @@ function makeEngine(SRD) {
     COIN_V, coinTotal, coinsFor, addCoins, splitCoins, priceGP,
     isContainer, holdsWeightless, invWeight, playedMs, playedText, startPlay, stopPlay, parsePlayed, playTotals, coinCount, coinLb, changeUp, cleanMoments, toggleMoment, isMoment, momentsOf, awayOf, keepItem, keptAt, levelStory,
     blankLoad, loadInfo, applyLoad, captureLoad, canCastNow, upcastInfo, tablesFor,
-    creature, bastionDefenders, wildShapeInfo, shapeOptions, setForms, enterShape, leaveShape, summonedBy,
+    creature, bastionDefenders, sheetFigures, figuresMoved, wildShapeInfo, shapeOptions, setForms, enterShape, leaveShape, summonedBy,
     addCompanion, companionsOut, renameCompanion, dropCompanion, allyHP, allyCond,
     encounterBudget, encounterRate, ENC_BANDS,
     scaleSummon, summonOptions, castSummon, dismissSummon, summonsOut, endConcentration, concDuration,
@@ -7673,7 +7717,7 @@ const INLINE = {
 
 const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 /* Raise when a conversion improvement needs books imported earlier to be loaded again */
-const BOOK_VERSION = 14;
+const BOOK_VERSION = 15;
 const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
 // what a creature is worth, by its challenge (the 2024 table)
 const XP_BY_CR = {0: 10, 0.125: 25, 0.25: 50, 0.5: 100, 1: 200, 2: 450, 3: 700, 4: 1100, 5: 1800, 6: 2300, 7: 2900, 8: 3900, 9: 5000, 10: 5900,
@@ -7885,7 +7929,7 @@ function convertFoundry(exp, opts) {
       if (cmd === 'award') return arg.replace(/(\d+)\s*([a-z]{2})/g, (m, a, b) => `${a} ${b.toUpperCase()}`);
       if (cmd === 'item') return opt.name || pos.join(' ');
       if (cmd === 'attack') return opt.formula || pos.join(' ');
-      WARN.push(['unknown-enricher', body]);
+      WARN.push(['unknown-enricher', (ctx && ctx.name) || '', cmd]);
       return arg;
     }
     if (body.startsWith('lookup')) {
@@ -7896,10 +7940,12 @@ function convertFoundry(exp, opts) {
       return '\x00LOOKUP\x00';
     }
     if (has(INLINE, body)) return INLINE[body];
-    WARN.push(['inline-formula', body]);
     if (!body.includes('@')) return body;
     // "the spell's level - 3" reads as words, as the worded formulas above do: "the spell's level minus 3"
-    return humanFormula(spacedSum(body)).replace(/ - (\d+)$/, ' minus $1').replace(/ \+ (\d+)$/, ' plus $1');
+    const worded = humanFormula(spacedSum(body)).replace(/ - (\d+)$/, ' minus $1').replace(/ \+ (\d+)$/, ' plus $1');
+    // one it couldn't put in words is noted, by the entry it is in, for Your books to say
+    if (/@/.test(worded)) WARN.push(['inline-formula', (ctx && ctx.name) || '', '']);
+    return worded;
   }
   function docName(uid) {
     const fx = /\.Item\.([A-Za-z0-9]{16})\.ActiveEffect\.([A-Za-z0-9]{16})/.exec(uid);
@@ -7985,6 +8031,14 @@ function convertFoundry(exp, opts) {
       if (ref.startsWith('@classes.') && ref.endsWith('.levels')) {
         if (ctx.name === 'Natural Recovery') ref = `ceil(${ref} / 2)`;   // the text asks for half the Druid level, rounded up
         return `<span class="live" data-f="${ref}"></span>`;
+      }
+      /* A lookup of the entry's own figures: its reach or range, an object's Armor Class or hit points, read
+         off the entry itself; a spell's own level is the level it is cast at, said in words. */
+      if (ref === '@item.level' && ctx.system && ctx.system.school != null) return "the spell's level";
+      // in a stat block the entry is one of the creature's own (its Light Hammer), not the creature
+      if (ref.startsWith('@item.') && (ctx.item || ctx.system)) {
+        const v = ref.slice(6).split('.').reduce((at, k) => (at && typeof at === 'object' ? at[k] : undefined), ctx.item || ctx.system);
+        if ((typeof v === 'number' && Number.isFinite(v)) || (typeof v === 'string' && /^[\w .+-]{1,20}$/.test(v) && v.trim())) return esc(String(v));
       }
       if (ref.startsWith('@classes.') || ref.startsWith('@item.')) return '\x00DROP\x00';
       return `<span class="live" data-f="${ref}"></span>`;
@@ -8667,7 +8721,7 @@ function convertFoundry(exp, opts) {
       html = sbNumbers(html, {it, isy, act, attack, L, abil, pb, docSys, skill});
       // a placeholder the book never filled in, and the gap a dropped one leaves behind
       html = html.replace(/<p[^>]*class="[^"]*hide-in-embed[^"]*"[^>]*>[\s\S]*?<\/p>/gi, '');
-      const text = clean(html, {name: doc.name, system: docSys}, 1)
+      const text = clean(html, {name: doc.name, system: docSys, item: isy}, 1)
         .replace(/<span class="live"[^>]*><\/span>/g, '')   // nothing on a stat block reads off a character
         .replace(/\{[a-z][a-z0-9_.-]*\}/gi, '')
         .replace(/\(\s*\)/g, '').replace(/ +([,.;:])/g, '$1').replace(/ {2,}/g, ' ');
@@ -8759,7 +8813,8 @@ function convertFoundry(exp, opts) {
   }
 
   const out = {
-    meta: Object.assign({modules: (exp.modules || []).map(m => ({id: m.id, title: m.title || m.id, version: m.version || ''})), foundry: exp.foundry || '', system: exp.system || '', leftOut}, opts.meta || {}),
+    meta: Object.assign({modules: (exp.modules || []).map(m => ({id: m.id, title: m.title || m.id, version: m.version || ''})), foundry: exp.foundry || '', system: exp.system || '', leftOut,
+      unread: unreadOf(WARN)}, opts.meta || {}),
     classes: CLASSES, subclasses: SUBCLASSES, features: FEATURES, species: SPECIES, backgrounds: BACKGROUNDS,
     feats: FEATS, spells: SPELLS, items: ITEMS, facilities: FACILITIES, tables: TABLES_OUT, rules: RULES, creatures: CREATURES, monsters: MONSTERS, warnings: WARN,
     numbers: opts.rules ? null : numbersFrom(RULES),
@@ -9424,6 +9479,9 @@ const CHANGE_NAMES = [
   [/^system\.skills\.(\w+)\.roll\.bonus$/, m => `system.skills.${m[1]}.bonuses.check`],
   [/^system\.rolls\.(damage|attack)\.(mwak|rwak|msak|rsak)\.bonus$/, m => `system.bonuses.${m[2]}.${m[1]}`],
   [/^system\.damage\.types$/, () => 'system.damage.base.types'],
+  // the rest of Foundry's own table of moved bonuses (BONUS_FIELD_PATHS in the system's actor data)
+  [/^system\.rolls\.ability\.(check|save|skill)\.bonus$/, m => `system.bonuses.abilities.${m[1]}`],
+  [/^system\.attributes\.(concentration|death)\.roll\.bonus$/, m => `system.attributes.${m[1]}.bonuses.save`],
 ];
 function oldChange(c) {
   if (!c || typeof c.key !== 'string') return c;
@@ -9521,6 +9579,75 @@ function shadowLineages(S, B) {
     const whole = m && mine[m[1].toLowerCase()];
     if (whole) S.species[k] = Object.assign({}, v, {shadow: true, keep: whole});
   });
+}
+
+/* ---------- What the ledger was last checked against ----------
+   The versions of Foundry, its D&D system and the book modules whose exports were last read and checked here,
+   sheets and all. An export from anything newer may write the books differently (the D&D system's 6.1 renamed
+   subclasses and moved choices), so Your books says so, by name, until the ledger is checked against it. */
+const TESTED = {foundry: '14.371', system: '6.1.2', when: '2026-12-17',
+  modules: {'dnd-players-handbook': '3.0.0', 'dnd-dungeon-masters-guide': '3.0.0', 'dnd-monster-manual': '1.4.0', 'dnd-forge-artificer': '2.0.0'}};
+function versionCmp(a, b) {
+  const x = String(a || '').split(/[.-]/).map(Number), y = String(b || '').split(/[.-]/).map(Number);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) { const p = Number.isFinite(x[i]) ? x[i] : -1, q = Number.isFinite(y[i]) ? y[i] : -1; if (p !== q) return p > q ? 1 : -1; }
+  return 0;
+}
+function newerThanTested(meta) {
+  const m = meta || {}, out = [];
+  if (m.foundry && versionCmp(m.foundry, TESTED.foundry) > 0) out.push({what: 'Foundry', now: String(m.foundry), checked: TESTED.foundry});
+  if (m.system && versionCmp(m.system, TESTED.system) > 0) out.push({what: 'the D&D system', now: String(m.system), checked: TESTED.system});
+  (m.modules || []).forEach(x => {
+    if (!x || !x.id || !x.version) return;
+    const was = TESTED.modules[x.id];
+    if (!was || versionCmp(x.version, was) > 0) out.push({what: String(x.title || x.id), now: String(x.version), checked: was || ''});
+  });
+  return out;
+}
+
+/* ---------- What the reader didn't understand ----------
+   Every setting an effect can change that the ledger has met in the books and checked: those it reads, and
+   those it leaves aside on purpose (an item's own name or price when it is enchanted, a token's light, an
+   advantage the feature's words already say, since the ledger never rolls). A setting not on this list is new
+   to the ledger, which is how a change in Foundry shows: Your books names it, with the entries that use it,
+   rather than the sheet quietly going without it. */
+const KNOWN_FX = [
+  /^(name|img|price|attack|damage|save|check|d20|heal)$/,
+  /^system\.(description\.value|properties|rarity|price\.(value|denomination)|attunement|magicalBonus|armor\.(magicalBonus|value|dex)|strength|stealth|preparation\.mode|prepared|range\.(value|long|reach|units)|proficient|activation\.(type|value|condition)|uses\.(max|recovery|spent)|type\.(value|subtype|baseItem)|mastery|unidentified\.(description|name)|identified|equipped|quantity|weight\.value|level|school|components\.\w+|materials\.\w+|target\.[\w.]+|duration\.(value|units)|details\.(type\.(value|subtype|swarm|custom)|alignment))$/,
+  /^system\.damage\.(base\.(types|number|denomination|bonus|custom\.(enabled|formula))|parts|versatile\.(types|number|denomination)|bonus|types)$/,
+  /^activities\[\w+\]\.[\w.\[\]]+$/, /^(token|ATL)\.[\w.]+$/, /^macro\.\w+$/,
+  /^system\.abilities\.\w+\.(value|max|proficient|bonuses\.(check|save)|(check|save)\.roll\.(mode|min|max))$/,
+  /^system\.skills\.\w+\.(value|ability|bonuses\.(check|passive)|roll\.(mode|min|max))$/,
+  /^system\.tools\.[\w-]+(\.(value|prof|ability|bonuses\.check|roll\.(mode|min)))?$/,
+  /^system\.attributes\.(ac\.(bonus|calc|formula|flat|cover|min)|movement\.\w+|senses\.(ranges\.)?\w+|senses\.units|init\.(bonus|ability|roll\.(mode|min))|(death|concentration)\.(roll\.(mode|min|max)|bonuses\.save)|concentration\.(limit|ability)|hp\.(bonuses\.(level|overall)|max|tempmax)|attunement\.max|prof|bonus|exhaustion|spellcasting|encumbrance\.\w+)$/,
+  /^system\.bonuses\.((mwak|rwak|msak|rsak)\.(attack|damage)|abilities\.(check|save|skill)|spell\.(dc|attack))$/,
+  /^system\.traits\.(dr|di|dv|ci|dm\.amount\.\w+|dm\.bypasses)(\.(value|custom|bypasses))?$/,
+  /^system\.traits\.(languages\.(value|custom|communication\.\w+\.(value|units))|size|(weapon|armor|tool)Prof\.(value|custom|mastery\.(value|bonus)))$/,
+  /^system\.scale\.[\w-]+\.[\w-]+\.(faces|number|value|modifiers|period)$/,
+  /^system\.spells\.(spell\d|pact)\.(value|override|max|level)$/, /^system\.resources\.\w+\.(value|max|lr|sr|label)$/,
+  /^flags\.dnd5e\.(diamondSoul|enhancedDualWielding|elvenAccuracy|halflingLucky|halflingNimbleness|ignoreArmorSpeedReduction|initiativeAlert|initiativeAdv|jackOfAllTrades|observantFeat|tavernBrawlerFeat|powerfulBuild|reliableTalent|remarkableAthlete|toolExpertise|weaponCriticalThreshold|spellCriticalThreshold|meleeCriticalDamageDice|meleeCriticalDamageDice)$/,
+];
+const UNREAD_WORDS = {marker: 'roll markers it doesn’t know', formula: 'formulas it couldn’t put in words', lookup: 'figures it couldn’t look up', markup: 'markup left in the words', effect: 'effect settings new to the ledger'};
+function unreadOf(warn) {
+  const by = {};
+  const kindOf = {'unknown-enricher': 'marker', 'inline-formula': 'formula', 'lookup-left': 'lookup', 'markup-left': 'markup'};
+  (warn || []).forEach(w => { const k = kindOf[w[0]]; if (!k) return; const r = by[k] = by[k] || {n: 0, names: []}; r.n++; const nm = String(w[1] || '').slice(0, 80); if (nm && !r.names.includes(nm) && r.names.length < 8) r.names.push(nm); });
+  return by;
+}
+/* What a stored book holds that the ledger didn't understand: what the reader noted as it read (for a book
+   read since version 15), and every effect setting not on the list above, read with today's names for old ones.
+   Names, keys and counts only: never the books' own words. */
+function unread(B) {
+  const kinds = [], text = ((B || {}).meta || {}).unread || {};
+  ['marker', 'formula', 'lookup', 'markup'].forEach(k => { const r = text[k]; if (r && r.n) kinds.push({kind: k, what: UNREAD_WORDS[k], n: r.n, names: (r.names || []).slice()}); });
+  const keys = new Set(), names = [];
+  const look = o => { if (!o || typeof o !== 'object') return; let hit = false;
+    [...(Array.isArray(o.fx) ? o.fx : []), ...(Array.isArray(o.enchant) ? o.enchant : [])].forEach(e => ((e && e.changes) || []).forEach(ch => {
+      const k = String((oldChange(ch) || {}).key || ''); if (k && !KNOWN_FX.some(re => re.test(k))) { keys.add(k); hit = true; } }));
+    if (hit && o.name && !names.includes(o.name) && names.length < 8) names.push(String(o.name).slice(0, 80)); };
+  ['features', 'items', 'spells', 'species', 'backgrounds', 'classes', 'subclasses'].forEach(c => Object.values((B || {})[c] || {}).forEach(look));
+  ((B || {}).feats || []).forEach(look);
+  if (keys.size) kinds.push({kind: 'effect', what: UNREAD_WORDS.effect, n: keys.size, names, keys: [...keys].sort().slice(0, 20)});
+  return {kinds, total: kinds.reduce((t, r) => t + r.n, 0)};
 }
 
 /* The Bastion Defenders the Dungeon Master's Guide gives stat blocks to are the players' own troops,
@@ -10173,7 +10300,7 @@ function mineImport(M0, file) {
 }
 const api = {convertFoundry, bookDelta, mineBlank, mineExport, mineImport, mineCreature, MINE_CR, MINE_CSIZE, MINE_CKIND, MINE_CSEC, MINE_CUSES, MINE_COND, mineSpell, mineSubclass, mineSpecies, mineBackground, MINE_SIZE, MINE_DARK, MINE_TOOLPICK, MINE_PROG, mineFx, mineFxRows, mineFxChanges, MINE_FX, MINE_FX_LISTS, MINE_PROFLVL,
   MINE_SCHOOL, MINE_LEVELS, MINE_ACT, MINE_ROLL, MINE_HOW, MINE_ABIL, mineItem, mineFeat, minePut, mineDrop, mineList, mineForm, mineCheck, mineEmpty, mineText, mineId,
-  MINE_WHAT, MINE_RARITY, MINE_CAT, MINE_PROPS, MINE_WHEN, MINE_KIND, MINE_DMG, MINE_DICE, bookWhole, isWhole, bookCounts, bookDiff, applyBook, safeHTML, safeBook, safeKey, fixData, slug, numbersFrom, mendText, BOOK_VERSION, XP_BY_CR, HIT_LABEL};
+  unread, KNOWN_FX, TESTED, versionCmp, newerThanTested, MINE_WHAT, MINE_RARITY, MINE_CAT, MINE_PROPS, MINE_WHEN, MINE_KIND, MINE_DMG, MINE_DICE, bookWhole, isWhole, bookCounts, bookDiff, applyBook, safeHTML, safeBook, safeKey, fixData, slug, numbersFrom, mendText, BOOK_VERSION, XP_BY_CR, HIT_LABEL};
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 else root.Convert = api;
 })(typeof window !== 'undefined' ? window : this);
@@ -10218,7 +10345,10 @@ let SRD = null, E = null;
 const CH = {};      // characters by id
 const EN = {};      // journal entries by id: a session {char, kind:'session', date, title, text, log, n}, or a note
                     // {char, kind:'note', type, name, text, n}. kind:'notes' is the single Notes box of older versions.
-let ready = false, readOnly = false, loadError = '', saveStuck = false, setAside = '';
+let ready = false, readOnly = false, loadError = '', saveStuck = false, setAside = '', slowOpen = false;
+/* The artifact's runtime can take a minute to hand over the database on a slow connection: after ten seconds
+   the opening words say it is still connecting, so the page never just sits there */
+setTimeout(() => { if (!ready && !loadError) { slowOpen = true; try { render(); } catch (_) {} } }, 10000);
 const badLoad = [];     // characters the ledger couldn't read, named so they can be reported rather than silently lost
 /* Whether the app has put a copy of itself on the device. On the device build that is the difference
    between a ledger that opens at the table and one that wants a signal, and you should not have to
@@ -10489,19 +10619,23 @@ const Store = {
   },
   onCol(col, qs, scope) {
     const map = col === 'chars' ? CH : EN, seen = new Set();
+    /* What the database hands over is frozen (runtime contract 0.2.110: "edit a copy"), nested lists and all:
+       a picture's pins, a character's picks. Each document is taken as a copy of its own, so the ledger can go on
+       changing what it holds as it always has. */
+    const own = d => { const v = d.data(); return v == null ? v : JSON.parse(JSON.stringify(v)); };
     let changed = false;
     qs.docs.forEach(d => {
-      if (col === 'chars' && d.id.endsWith(PIC)) { const id = d.id.slice(0, -PIC.length), pic = (d.data() || {}).portrait || '';
+      if (col === 'chars' && d.id.endsWith(PIC)) { const id = d.id.slice(0, -PIC.length), pic = (own(d) || {}).portrait || '';
         if (this.pics[id] !== pic) { this.pics[id] = pic; changed = true; } return; }
       const p = `${col}/${d.id}`; seen.add(p);
       // Changed elsewhere while this device has a change of its own waiting: kept, and merged before that is sent
-      if (this.pend.has(p)) { try { const data = d.data(); if (JSON.stringify(data) !== this.last[p]) this.remote[p] = data; } catch (_) {} return; }
+      if (this.pend.has(p)) { try { const data = own(d); if (JSON.stringify(data) !== this.last[p]) this.remote[p] = data; } catch (_) {} return; }
       // One unreadable character must never stop the ledger from opening
       try {
-        const data = d.data(), j = JSON.stringify(data);
+        const data = own(d), j = JSON.stringify(data);
         if (this.last[p] === j) return;
         this.last[p] = j; map[d.id] = col === 'chars' ? adopt(data) : {...data}; changed = true;
-      } catch (e) { badLoad.push(`${(d.data() || {}).name || d.id}: ${e && e.message}`); }
+      } catch (e) { let nm = d.id; try { nm = (d.data() || {}).name || d.id; } catch (_) {} badLoad.push(`${nm}: ${e && e.message}`); }
     });
     // a window over one character's entries says nothing about anyone else's: only its own are let go
     const inScope = id => !scope || scope === '*' || (map[id] && map[id].char === scope);
@@ -10600,7 +10734,7 @@ const Store = {
     const p = `${col}/${id}`, map = col === 'chars' ? CH : EN;
     let theirs = this.remote[p] || null;
     delete this.remote[p];
-    if (this.tries[p]) { try { const s = await this.db.doc(p).get(); if (s && s.exists) theirs = s.data(); } catch (_) {} }
+    if (this.tries[p]) { try { const s = await this.db.doc(p).get(); if (s && s.exists) theirs = JSON.parse(JSON.stringify(s.data())); } catch (_) {} }
     if (!theirs || this.last[p] === undefined || !map[id] || JSON.stringify(theirs) === this.last[p]) return;
     let baseRec; try { baseRec = JSON.parse(this.last[p]); } catch (_) { return; }
     const both = [];
@@ -11105,7 +11239,7 @@ function render() {
   try {
     withFocus(() => {
       const app = $('#app');
-      if (!ready) { app.innerHTML = appbarHTML() + `<div class="state-msg"><h2>${loadError ? 'The ledger couldn’t load' : 'Opening the ledger…'}</h2>${loadError ? `<p>${esc(loadError)}</p>` : ''}</div>`; return; }
+      if (!ready) { app.innerHTML = appbarHTML() + `<div class="state-msg"><h2>${loadError ? 'The ledger couldn’t load' : 'Opening the ledger…'}</h2>${loadError ? `<p>${esc(loadError)}</p>` : slowOpen ? '<p>Still connecting to where your ledger is saved. On a slow connection this can take up to a minute.</p>' : ''}</div>`; return; }
       if (ui.only && readOnly && CH[ui.only]) { ui.cur = ui.only; ui.view = 'sheet'; }
       if (ui.view === 'sheet' && (!ui.cur || !CH[ui.cur] || E.isDraft(CH[ui.cur]))) { ui.view = 'roster'; if (ui.only && !CH[ui.only]) ui.only = null; }
       if (ui.view === 'builder' && !ui.b) ui.view = 'roster';
@@ -14075,8 +14209,8 @@ function bioHTML(c, d) {
     ${dmCardPanelHTML(c, d)}
     <div class="panel wide"><h2 class="sec">Share</h2><p class="tiny-note">A ledger is shared from the page’s own Share menu, and whoever you share it with can read every character in it. This copies the ending that opens straight on ${esc(c.name || 'this character')}: paste it onto the end of the ledger’s link.</p>
       <div class="rest-btns"><button class="btn sm" data-act="share-char">Copy the link ending for ${esc(c.name || 'this character')}</button><code class="hashcode">#c-${esc(ui.cur)}</code></div></div>
-    <div class="panel wide"><h2 class="sec">On paper</h2><p class="tiny-note">Saves a one-file sheet for the table: scores, saves, skills, attacks, prepared spells, features, equipment and a box for notes. Open it and print it, or choose Save as PDF.</p>
-      <div class="rest-btns"><button class="btn sm" data-act="print-sheet">Save a printable sheet</button></div></div>
+    <div class="panel wide"><h2 class="sec">On paper</h2><p class="tiny-note">Saves a one-file sheet for the table: scores, saves, skills, attacks, prepared spells, features, equipment and a box for notes. Open it and print it, or choose Save as PDF. A copy to keep adds their own words and their whole journal, in a page any browser opens, with or without the ledger.</p>
+      <div class="rest-btns"><button class="btn sm" data-act="print-sheet">Save a printable sheet</button><button class="btn sm" data-act="keep-sheet">Save a copy to keep</button></div></div>
     <div class="panel wide backup"><h2 class="sec">Backups</h2><p class="tiny-note">Export saves this character and their journal in one file. Import it on the character list to bring it back, here or in the offline app.</p>
       <div class="rest-btns"><button class="btn sm primary" data-act="export">Export this character</button><button class="btn sm" data-act="dup">Make a copy</button>
       ${ui.confirm === 'delchar' ? `<button class="btn sm danger" data-act="delchar">Delete ${esc(c.name || 'this character')} for good</button><button class="btn sm ghost" data-act="confirm-off">Keep</button>` : '<button class="btn sm ghost danger" data-act="confirm" data-what="delchar">Delete character</button>'}</div></div></div>`;
@@ -16148,7 +16282,21 @@ async function runRestore() {
   markBackup(Date.parse(o.exported) || Date.now()); render(); renderRestore();
 }
 /* ---------- A sheet for paper: one file you open and print, or save as a PDF */
-function printSheetHTML(c, d) {
+/* The character's own words and journal, for a copy to keep: what they wrote, read as words (any markup in a
+   note becomes its text, through DOMParser, which runs nothing), newest session last as they were played. */
+function keptWordsHTML(c, cid) {
+  const words = t => { const h = String(t || ''); if (!/[<&]/.test(h)) return h; try { return new DOMParser().parseFromString(h.replace(/<br\s*\/?>/gi, '\n').replace(/<\/p>/gi, '\n\n'), 'text/html').body.textContent || ''; } catch (_) { return h.replace(/<[^>]+>/g, ''); } };
+  const para = t => `<div class="pkeep">${esc(words(t).trim())}</div>`;
+  const det = c.details || {};
+  const own = [['Appearance', det.appearance], ['Backstory', det.backstory], ['Notes', det.notes]].filter(([, v]) => String(v || '').trim());
+  const ents = Object.entries(EN).filter(([, e]) => e && e.char === cid).map(([id, e]) => ({...e, id}));
+  const sessions = ents.filter(e => e.kind === 'session').sort((a, b) => num(a.n) - num(b.n) || String(a.date || '').localeCompare(String(b.date || '')));
+  const notes = ents.filter(e => e.kind === 'note' || (e.kind === 'notes' && String(e.text || '').trim())).sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+  return `${own.length ? `<section class="pcard pwide"><h2>In their own words</h2>${own.map(([k, v]) => `<h3>${esc(k)}</h3>${para(v)}`).join('')}</section>` : ''}
+    ${sessions.length ? `<section class="pcard pwide"><h2>Sessions</h2>${sessions.map(e => `<h3>${esc(e.title || 'A session')}${e.date ? ` <i>${esc(e.date)}</i>` : ''}</h3>${para(e.text)}${(e.log || []).length ? `<ul class="plist">${e.log.map(x => `<li><span>${esc(words(x.t))}</span></li>`).join('')}</ul>` : ''}`).join('')}</section>` : ''}
+    ${notes.length ? `<section class="pcard pwide"><h2>Notes</h2>${notes.map(e => `<h3>${esc(e.name || (e.kind === 'notes' ? 'Notes' : 'A note'))}${e.type ? ` <i>${esc(e.type)}</i>` : ''}</h3>${para(e.text)}`).join('')}</section>` : ''}`;
+}
+function printSheetHTML(c, d, keep) {
   const T = E.turnActions(c, d);
   const line = charLine(c, d);
   const box = (label, v, sub) => `<div class="pb"><span class="pl">${esc(label)}</span><b>${esc(String(v))}</b>${sub ? `<span class="ps">${esc(sub)}</span>` : ''}</div>`;
@@ -16216,12 +16364,12 @@ table{width:100%;border-collapse:collapse;font-size:11.5px}th,td{text-align:left
         <p class="pmeta">Coins: ${['pp', 'gp', 'ep', 'sp', 'cp'].map(k => `${num(c.coins[k])} ${k.toUpperCase()}`).join(' · ')}</p></section>
       ${c.details.personality ? `<section class="pcard"><h2>Personality</h2><p class="pmeta">${esc(c.details.personality)}</p></section>` : ''}
       ${c.bastion ? `<section class="pcard"><h2>Bastion</h2><p class="pmeta">${esc(c.bastion.name || 'Unnamed')} · turn ${c.bastion.turn} · day ${c.bastion.day}</p></section>` : ''}
-      <section class="pcard"><h2>Notes</h2><div class="pnote"></div></section>
+      ${keep ? keptWordsHTML(c, ui.cur) : '<section class="pcard"><h2>Notes</h2><div class="pnote"></div></section>'}
     </div>
     <p class="pfoot">${esc(c.name || 'This character')} · printed from the Adventurer’s Ledger on ${today()}. ● proficient · ◉ expertise · ◐ half · ★ always prepared · (C) concentration · (R) ritual.<br>
       Rules content from the System Reference Document 5.2 by Wizards of the Coast LLC, licensed under CC BY 4.0.</p>`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>${esc(c.name || 'Character')} — character sheet</title><style>${css}</style></head><body>${body}</body></html>`;
+    <title>${esc(c.name || 'Character')} — ${keep ? 'a copy to keep' : 'character sheet'}</title><style>${css}.pwide{grid-column:1/-1}.pkeep{white-space:pre-wrap;margin:2px 0 8px}.pcard h3{font-size:13px;margin:10px 0 2px}.pcard h3 i{font-weight:400;opacity:.7}</style></head><body>${body}</body></html>`;
 }
 /* ---------- A card for the DM
    The figures a DM asks for across the table, on one card: shown on Bio just as it will be sent, and sent
@@ -16341,6 +16489,13 @@ function printSheet() {
   const c = CH[ui.cur], d = E.derive(c);
   saveFile(`${slugOf(c.name)}-sheet-${today()}.html`, printSheetHTML(c, d), 'text/html',
     'Printable sheet saved. Open the file and print it, or choose Save as PDF.');
+}
+/* A copy to keep: the printable sheet with the character's own words and whole journal, one page that opens in
+   any browser with nothing else, so the character outlives any app. Names only from the rules, never their text. */
+function keepSheet() {
+  const c = CH[ui.cur], d = E.derive(c);
+  saveFile(`${slugOf(c.name)}-keep-${today()}.html`, printSheetHTML(c, d, true), 'text/html',
+    'A copy to keep saved: the sheet, their own words and their journal. It opens in any browser.');
 }
 
 function importFile(file) {
@@ -16615,6 +16770,24 @@ function changedHTML(df) {
     ${lost.length ? `<p class="warn">Something the last reading had is missing from this one. If that is a surprise, check the modules were all turned on in that world before you exported.</p>` : ''}
     <p class="tiny-note">${df.same} entries were already there.</p>${ver}${kind}</div>`;
 }
+/* An export from newer versions of Foundry, its D&D system or a book module than the ledger was last checked
+   against: said by name, so a change in how Foundry writes the books is looked for, not met at the table. */
+function newerHTML() {
+  const nw = BOOK ? Convert.newerThanTested(BOOK.meta) : [];
+  if (!nw.length) return '';
+  return `<p class="warn" id="bk-newer">Your export comes from ${esc(nw.map(x => x.checked ? `${x.what} ${x.now} (the ledger was checked with ${x.checked})` : `${x.what} ${x.now} (never checked with the ledger)`).join('; '))}. Most updates change nothing, but one in December 2026 renamed subclasses and moved choices. Look at What changed after loading, and at what the reader didn’t understand, below.</p>`;
+}
+/* What the reader didn't understand in these books, by kind, with the entries named: left out of the sheets,
+   so a list that grows after a Foundry update shows what that update changed. */
+let UNREAD = null, UNREAD_FOR = null;
+function unreadHTML() {
+  if (!BOOK) return '';
+  if (UNREAD_FOR !== BOOK) { UNREAD = Convert.unread(BOOK); UNREAD_FOR = BOOK; }
+  if (!UNREAD.total) return '<p class="tiny-note" id="bk-unread">Everything in your books is something the ledger knows.</p>';
+  return `<details class="bk-unread" id="bk-unread"><summary>What the reader didn’t understand (${UNREAD.total})</summary>
+    <ul>${UNREAD.kinds.map(k => `<li>${k.n} ${esc(k.what)}${k.names.length ? `, in ${esc(k.names.join(', '))}${k.names.length >= 8 ? ' and others' : ''}` : ''}${k.keys ? ` <span class="tiny-note">(${esc(k.keys.join(', '))})</span>` : ''}</li>`).join('')}</ul>
+    <p class="tiny-note">These are left out of your sheets and stat blocks, so nothing wrong is shown in their place. If this list grows after Foundry or a book module is updated, that update changed how your books are written.</p></details>`;
+}
 const stale = () => !!BOOK && num(BOOK.v) < Convert.BOOK_VERSION;
 const whole = () => !!BOOK && !!BOOK.full;
 /* What each version of the ledger learned to read from the books, for the note asking to load them again */
@@ -16628,7 +16801,8 @@ const BOOK_NEWS = {3: 'uses kept on single actions, the Psychic Blade, Aasimar d
   11: 'every other creature your books hold, for the DM’s section on the menu, and in every stat block what a hit does, how often a thing can be used, legendary actions and gear',
   12: 'every creature in your books, now that the macro carries them all',
   13: 'a creature’s save DC worked out the way Foundry works it out, and a kind for creatures whose kind the rules don’t list',
-  14: 'what a spell calls up said with your own figures (the Grasping Vine’s escape is against your spell save DC), and an escape DC read off a creature’s Athletics'};
+  14: 'what a spell calls up said with your own figures (the Grasping Vine’s escape is against your spell save DC), and an escape DC read off a creature’s Athletics',
+  15: 'a list of anything in your books the reader didn’t understand, and a creature’s reach and range read off its own attacks'};
 /* The first macro carried, out of any book with more than forty creatures, only the Beasts and what spells
    call up, so most of a Monster Manual never reached the ledger. A book read from such an export (any read
    before version 12, or one whose export says it left creatures out) needs exporting again, not loading
@@ -16654,6 +16828,7 @@ function renderBooks() {
     : s.state === 'done' ? `<p class="bk-status good" role="status">${esc(s.msg)}</p>` : '';
   const loaded = BOOK ? `<div class="bk-loaded"><p><b>${esc(bookTitles(BOOK))}</b>, loaded${esc(when)}.</p><p>${esc(countsLine(k))}.</p>
     <p class="tiny-note">${whole() ? 'The ledger works from these books. The free rules stay underneath for anything they don’t cover, and for anyone you share a ledger with.' : 'These are what your books add to the free rules. An export with the Player’s Handbook in it is used as the rules in its own right.'}</p>${reexport() ? `<p class="warn" id="bk-reexport">${esc(reexportNote())}</p>` : stale() ? `<p class="warn">Since you loaded these, the ledger has learned to read more from them: ${esc(staleNews())}. Load the same ledger-books.json again to pick that up; your characters stay as they are.</p>` : ''}
+    ${newerHTML()}${unreadHTML()}
     ${s.confirm ? `<p>Remove your books from the ledger? Characters keep their choices, and they come back when you load the file again.</p><div class="rest-btns"><button class="btn danger sm" data-act="bk-remove">Remove them</button><button class="btn sm ghost" data-act="bk-keep">Keep them</button></div>`
       : '<button class="link danger" data-act="bk-ask">Remove your books</button>'}</div>` : '';
   const hbWhen = HOME && HOME.meta && HOME.meta.loaded ? ` on ${new Date(HOME.meta.loaded).toLocaleDateString(undefined, {day: 'numeric', month: 'short', year: 'numeric'})}` : '';
@@ -16674,7 +16849,7 @@ function renderBooks() {
     <div class="bk-btns"><button type="button" class="btn sm ghost" data-act="mine-export" ${made.length ? '' : 'disabled'}>Export these</button><button type="button" class="btn sm ghost" data-act="mine-import" ${Books.avail ? '' : 'disabled'}>Load a homebrew file</button></div>
     <div class="bk-btns"><button type="button" class="btn sm" data-act="mine-add" data-k="item" ${Books.avail ? '' : 'disabled'}>Write an item</button><button type="button" class="btn sm" data-act="mine-add" data-k="creature" ${Books.avail ? '' : 'disabled'}>Write a creature</button><button type="button" class="btn sm" data-act="mine-add" data-k="spell" ${Books.avail ? '' : 'disabled'}>Write a spell</button><button type="button" class="btn sm" data-act="mine-add" data-k="subclass" ${Books.avail ? '' : 'disabled'}>Write a subclass</button><button type="button" class="btn sm" data-act="mine-add" data-k="feat" ${Books.avail ? '' : 'disabled'}>Write a feat</button><button type="button" class="btn sm" data-act="mine-add" data-k="species" ${Books.avail ? '' : 'disabled'}>Write a species</button><button type="button" class="btn sm" data-act="mine-add" data-k="background" ${Books.avail ? '' : 'disabled'}>Write a background</button></div></div>`;
   renderInto(dlg('bookdlg'), `<form method="dialog" class="dlg" onsubmit="return false"><div class="dhead"><h2>Your books</h2><button type="button" class="btn sm" data-act="bk-close">Close</button></div>
-    ${loaded}${status}${s.state === 'done' ? changedHTML(s.diff) : ''}
+    ${loaded}${status}${s.state === 'done' ? changedHTML(s.diff) + sheetsHTML(s.sheets) : ''}
     ${Books.avail ? '' : `<p class="bk-status bad">${esc(Books.why || 'Your books can’t be saved in this view.')}</p>`}
     <ol class="bk-steps">
       <li><h3>1. Export from Foundry</h3><p>Open a world with your D&amp;D book modules turned on. As the GM, make a new macro, set its type to <b>Script</b>, paste this in and run it. It takes every official D&amp;D book that’s turned on — Player’s Handbook, Dungeon Master’s Guide, Eberron and the rest — and names them when it finishes. It changes nothing in your world.</p>
@@ -16686,6 +16861,23 @@ function renderBooks() {
     ${home}
     ${mineBlock}
     <p class="tiny-note">Your books are converted on this device and kept privately with your account, not in the ledger’s page, so sharing the link never shares them. Someone you share the ledger with sees your characters, with a note where they use content from your books.</p></form>`);
+}
+/* Every character on this device worked out again with the new books, against how they worked out before:
+   a change in the books (a module updated in Foundry, a subclass renamed) shows here, by name and figure,
+   the moment the books are loaded, rather than at the table. */
+const sheetsNow = () => Object.fromEntries(Object.keys(CH).map(id => [id, E.sheetFigures(CH[id])]));
+function sheetsMoved(before, after) {
+  const ids = Object.keys(after);
+  return {n: ids.length, moved: ids.map(id => ({id, name: (CH[id] || {}).name || 'A character', list: before[id] ? E.figuresMoved(before[id], after[id]) : []})).filter(x => x.list.length)};
+}
+function sheetsHTML(sm) {
+  if (!sm || !sm.n) return '';
+  if (!sm.moved.length) return `<div class="bk-sheets"><p>Every character on this device was worked out again with these books: ${sm.n === 1 ? 'the one is' : `all ${sm.n}`} the same.</p></div>`;
+  const names = l => `${l.slice(0, 6).join(', ')}${l.length > 6 ? ` and ${l.length - 6} more` : ''}`;
+  const sayMove = m => m.lost || m.gained ? `${m.what}: ${[m.lost.length ? `lost ${names(m.lost)}` : '', m.gained.length ? `gained ${names(m.gained)}` : ''].filter(Boolean).join('; ')}`
+    : `${m.what} ${m.was == null ? '—' : m.was} → ${m.now == null ? '—' : m.now}`;
+  return `<div class="bk-sheets"><p class="warn">Worked out again with these books, ${sm.moved.length} of your ${sm.n} character${sm.n === 1 ? '' : 's'} changed. Check each change is one you expect:</p>
+    <ul>${sm.moved.map(x => `<li><b>${esc(x.name)}</b>: ${esc(x.list.map(sayMove).join('; '))}</li>`).join('')}</ul></div>`;
 }
 async function loadBookFile(file) {
   ui.bk.state = 'working'; ui.bk.msg = `Reading ${file.name}…`; renderBooks();
@@ -16714,9 +16906,10 @@ async function loadBookFile(file) {
     ui.bk.msg = noRoom(e) ? 'There isn’t room to store your books. Nothing was changed.' : e && e.message === 'signed-out' ? 'Sign in on claude.ai to keep your books.' : 'Your books couldn’t be saved. Check your connection and try again.';
     renderBooks(); return;
   }
-  const was = BOOK;
+  const was = BOOK, before = sheetsNow();
   useBook(B); checkRoom();
   ui.bk.diff = Convert.bookDiff(was, B);
+  ui.bk.sheets = sheetsMoved(before, sheetsNow());
   ui.bk.state = 'done'; ui.bk.msg = B.full ? `Loaded as your rules: ${countsLine(k)}.` : `Added ${countsLine(k)}.`;
   render(); renderBooks();
 }
@@ -16744,8 +16937,10 @@ async function loadHomeFile(file) {
     ui.bk.msg = noRoom(e) ? 'There isn’t room to store it. Nothing was changed.' : e && e.message === 'signed-out' ? 'Sign in on claude.ai to keep it.' : 'It couldn’t be saved. Check your connection and try again.';
     renderBooks(); return;
   }
+  const before = sheetsNow();
   useBook(BOOK, H);
   ui.bk.diff = null;
+  ui.bk.sheets = sheetsMoved(before, sheetsNow());
   ui.bk.state = 'done'; ui.bk.msg = `Added ${countsLine(Convert.bookCounts(H))}.`;
   render(); renderBooks();
 }
@@ -18525,6 +18720,7 @@ function clickJournal(act, b, c, amt, e) {
     case 'dm-copy': dmCopy(); break;
     case 'export': exportChar(b.dataset.id || ui.cur); break;
     case 'print-sheet': printSheet(); break;
+    case 'keep-sheet': keepSheet(); break;
     case 'dup': { const id = uid(), cc = clone(c); cc.id = id; cc.name = `${c.name} (copy)`; CH[id] = E.migrate(cc); saveChar(id); ui.cur = id; rememberUi(); render(); toast('Made a copy. You’re now editing the copy.'); break; }
     /* The same deletion from the list of characters, without opening the one to go: the character, and
        every journal entry that was theirs. Asked for by id, and only after the row has asked first. */
